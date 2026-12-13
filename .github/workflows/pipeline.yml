@@ -1,0 +1,96 @@
+name: SuperKart Sales Forecast CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main            # Automatically triggers on push to the main branch
+  workflow_dispatch:     # lets you click "Run workflow" in the Actions tab
+
+permissions:
+  contents: write        # lets the pipeline commit the trained model back to main
+
+# If several pushes land close together, only the latest pipeline run is kept
+concurrency:
+  group: superkart-pipeline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------- JOB 1: Register Dataset ----------
+  register-dataset:
+    name: Register Dataset
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -r superkart_project/requirements.txt
+      - name: Register dataset
+        run: python superkart_project/model_building/data_register.py
+      - name: Upload registered dataset
+        uses: actions/upload-artifact@v4
+        with:
+          name: registered-data
+          path: superkart_project/data/SuperKart.csv
+
+  # ---------- JOB 2: Data Preparation ----------
+  data-preparation:
+    name: Data Preparation
+    needs: register-dataset          # waits for Job 1 to finish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -r superkart_project/requirements.txt
+      - name: Prepare data
+        run: python superkart_project/model_building/prep.py
+      - name: Upload train/test splits
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-splits
+          path: |
+            Xtrain.csv
+            Xtest.csv
+            ytrain.csv
+            ytest.csv
+
+  # ---------- JOB 3: Model Training + MLflow Tracking ----------
+  model-training:
+    name: Model Training
+    needs: data-preparation          # waits for Job 2 to finish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -r superkart_project/requirements.txt
+      - name: Download train/test splits
+        uses: actions/download-artifact@v4
+        with:
+          name: data-splits          # brings Xtrain/Xtest/ytrain/ytest from Job 2
+      - name: Start MLflow tracking server
+        run: |
+          nohup mlflow ui --host 0.0.0.0 --port 5000 &   # Run MLflow UI in the background
+          sleep 5                                        # give the server a moment to start
+      - name: Train model with MLflow tracking
+        run: python superkart_project/model_building/train.py
+      - name: Upload MLflow tracking data
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlflow-runs
+          path: mlruns/
+          if-no-files-found: ignore
+      - name: Commit trained model to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add superkart_project/deployment/best_superkart_sales_model_v1.joblib
+          git commit -m "Add trained SuperKart model [skip ci]" || echo "No changes to commit"
+          git pull --rebase origin main
+          git push origin HEAD:main
